@@ -22,10 +22,13 @@ export default function GroupPage({ params }) {
   const [memberError, setMemberError] = useState('')
   const [memberSuccess, setMemberSuccess] = useState('')
 
-  // Add expense state
+  // Expense modal state
   const [showExpenseModal, setShowExpenseModal] = useState(false)
+  const [editingExpense, setEditingExpense] = useState(null)
   const [expenseForm, setExpenseForm] = useState({ description: '', amount: '', paid_by: '' })
-  const [addingExpense, setAddingExpense] = useState(false)
+  const [splitMode, setSplitMode] = useState('equal')
+  const [customSplits, setCustomSplits] = useState({})
+  const [savingExpense, setSavingExpense] = useState(false)
   const [expenseError, setExpenseError] = useState('')
 
   // Settle state
@@ -35,15 +38,11 @@ export default function GroupPage({ params }) {
   const [settleError, setSettleError] = useState('')
 
   useEffect(() => {
-    if (!loading && !user) {
-      router.push('/login')
-    }
+    if (!loading && !user) router.push('/login')
   }, [user, loading, router])
 
   useEffect(() => {
-    if (user && id) {
-      fetchGroupData()
-    }
+    if (user && id) fetchGroupData()
   }, [user, id])
 
   async function fetchGroupData() {
@@ -63,15 +62,11 @@ export default function GroupPage({ params }) {
       if (groupRes.ok) {
         const groupData = await groupRes.json()
         setGroup(groupData.group)
-        // Set default paid_by to current user
-        setExpenseForm((prev) => ({ ...prev, paid_by: user.id }))
       }
-
       if (expensesRes.ok) {
         const expData = await expensesRes.json()
         setExpenses(expData.expenses || [])
       }
-
       if (balancesRes.ok) {
         const balData = await balancesRes.json()
         setBalances(balData)
@@ -80,6 +75,125 @@ export default function GroupPage({ params }) {
       console.error('Failed to fetch group data:', err)
     } finally {
       setLoadingGroup(false)
+    }
+  }
+
+  function openAddExpenseModal() {
+    setEditingExpense(null)
+    setExpenseForm({ description: '', amount: '', paid_by: user.id })
+    setSplitMode('equal')
+    setCustomSplits({})
+    setExpenseError('')
+    setShowExpenseModal(true)
+  }
+
+  function openEditExpenseModal(expense) {
+    setEditingExpense(expense)
+    setExpenseForm({
+      description: expense.description,
+      amount: parseFloat(expense.amount).toString(),
+      paid_by: expense.paid_by,
+    })
+
+    if (expense.splits && expense.splits.length > 0) {
+      const splits = {}
+      expense.splits.forEach((s) => { splits[s.user_id] = parseFloat(s.amount).toString() })
+      setCustomSplits(splits)
+
+      const memberCount = group?.members?.length || 1
+      const equalShare = parseFloat((parseFloat(expense.amount) / memberCount).toFixed(2))
+      const isEqual = expense.splits.every((s) => Math.abs(parseFloat(s.amount) - equalShare) < 0.02)
+      setSplitMode(isEqual ? 'equal' : 'custom')
+    } else {
+      setSplitMode('equal')
+      setCustomSplits({})
+    }
+
+    setExpenseError('')
+    setShowExpenseModal(true)
+  }
+
+  function handleSplitModeChange(mode) {
+    setSplitMode(mode)
+    if (mode === 'custom' && group?.members) {
+      const total = parseFloat(expenseForm.amount) || 0
+      const evenShare = total > 0 ? parseFloat((total / group.members.length).toFixed(2)) : 0
+      const splits = {}
+      group.members.forEach((m) => { splits[m.user_id] = evenShare > 0 ? evenShare.toString() : '' })
+      setCustomSplits(splits)
+    }
+  }
+
+  function getCustomSplitRemaining() {
+    const total = parseFloat(expenseForm.amount) || 0
+    const sumSplits = Object.values(customSplits).reduce((sum, v) => sum + (parseFloat(v) || 0), 0)
+    return parseFloat((total - sumSplits).toFixed(2))
+  }
+
+  async function handleSaveExpense(e) {
+    e.preventDefault()
+    setExpenseError('')
+
+    if (splitMode === 'custom') {
+      const total = parseFloat(expenseForm.amount)
+      const remaining = getCustomSplitRemaining()
+      if (Math.abs(remaining) > 0.01) {
+        setExpenseError(`Split amounts must add up to ₹${total.toFixed(2)}. Remaining: ₹${remaining.toFixed(2)}`)
+        return
+      }
+    }
+
+    setSavingExpense(true)
+
+    const splitsPayload = splitMode === 'custom'
+      ? Object.entries(customSplits)
+          .filter(([, v]) => parseFloat(v) > 0)
+          .map(([user_id, amount]) => ({ user_id, amount: parseFloat(amount) }))
+      : []
+
+    const url = editingExpense
+      ? `/api/expenses/${editingExpense.id}`
+      : `/api/groups/${id}/expenses`
+    const method = editingExpense ? 'PUT' : 'POST'
+
+    try {
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          description: expenseForm.description,
+          amount: parseFloat(expenseForm.amount),
+          paid_by: expenseForm.paid_by,
+          splits: splitsPayload,
+        }),
+      })
+
+      const data = await res.json()
+      if (!res.ok) {
+        setExpenseError(data.error || 'Failed to save expense')
+        return
+      }
+
+      setShowExpenseModal(false)
+      setEditingExpense(null)
+      setExpenseForm({ description: '', amount: '', paid_by: user.id })
+      setSplitMode('equal')
+      setCustomSplits({})
+      fetchGroupData()
+    } catch {
+      setExpenseError('Failed to save expense. Please try again.')
+    } finally {
+      setSavingExpense(false)
+    }
+  }
+
+  async function handleDeleteExpense(expenseId) {
+    if (!confirm('Delete this expense? This cannot be undone.')) return
+    try {
+      const res = await fetch(`/api/expenses/${expenseId}`, { method: 'DELETE' })
+      if (res.ok) fetchGroupData()
+    } catch (err) {
+      console.error('Delete expense error:', err)
     }
   }
 
@@ -97,7 +211,6 @@ export default function GroupPage({ params }) {
       })
 
       const data = await res.json()
-
       if (!res.ok) {
         setMemberError(data.error || 'Failed to add member')
         return
@@ -105,46 +218,11 @@ export default function GroupPage({ params }) {
 
       setMemberSuccess(`${data.member.name} has been added to the group!`)
       setMemberEmail('')
-      // Refresh group data
       fetchGroupData()
-    } catch (err) {
+    } catch {
       setMemberError('Failed to add member. Please try again.')
     } finally {
       setAddingMember(false)
-    }
-  }
-
-  async function handleAddExpense(e) {
-    e.preventDefault()
-    setExpenseError('')
-    setAddingExpense(true)
-
-    try {
-      const res = await fetch(`/api/groups/${id}/expenses`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          description: expenseForm.description,
-          amount: parseFloat(expenseForm.amount),
-          paid_by: expenseForm.paid_by,
-          splits: [], // empty = split evenly
-        }),
-      })
-
-      const data = await res.json()
-
-      if (!res.ok) {
-        setExpenseError(data.error || 'Failed to add expense')
-        return
-      }
-
-      setShowExpenseModal(false)
-      setExpenseForm({ description: '', amount: '', paid_by: user.id })
-      fetchGroupData()
-    } catch (err) {
-      setExpenseError('Failed to add expense. Please try again.')
-    } finally {
-      setAddingExpense(false)
     }
   }
 
@@ -175,16 +253,14 @@ export default function GroupPage({ params }) {
       })
 
       const data = await res.json()
-
       if (!res.ok) {
         setSettleError(data.error || 'Failed to record settlement')
         return
       }
 
       setShowSettleModal(false)
-      setSettleData({ payer_id: '', payee_id: '', amount: '' })
       fetchGroupData()
-    } catch (err) {
+    } catch {
       setSettleError('Failed to record settlement. Please try again.')
     } finally {
       setSettling(false)
@@ -258,7 +334,7 @@ export default function GroupPage({ params }) {
             <div className="flex items-center justify-between mb-4">
               <h2 className="text-lg font-semibold text-gray-900">Expenses</h2>
               <button
-                onClick={() => { setShowExpenseModal(true); setExpenseError('') }}
+                onClick={openAddExpenseModal}
                 className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors"
               >
                 + Add Expense
@@ -275,22 +351,44 @@ export default function GroupPage({ params }) {
               <div className="space-y-3">
                 {expenses.map((expense) => (
                   <div key={expense.id} className="bg-white rounded-xl border border-gray-200 p-4">
-                    <div className="flex items-center justify-between">
-                      <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex-1 min-w-0">
                         <p className="font-medium text-gray-900">{expense.description}</p>
                         <p className="text-sm text-gray-500 mt-0.5">
                           Paid by <span className="font-medium">{expense.paid_by_name}</span>
                           {' · '}
-                          {new Date(expense.created_at).toLocaleDateString()}
+                          {new Date(expense.created_at).toLocaleDateString('en-IN')}
                         </p>
                       </div>
-                      <div className="text-right">
-                        <p className="text-lg font-semibold text-gray-900">
-                          ${parseFloat(expense.amount).toFixed(2)}
-                        </p>
-                        <p className="text-xs text-gray-500">
-                          {expense.splits.length} split{expense.splits.length !== 1 ? 's' : ''}
-                        </p>
+                      <div className="flex items-center gap-3 flex-shrink-0">
+                        <div className="text-right">
+                          <p className="text-lg font-semibold text-gray-900">
+                            ₹{parseFloat(expense.amount).toFixed(2)}
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            {expense.splits.length} split{expense.splits.length !== 1 ? 's' : ''}
+                          </p>
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <button
+                            onClick={() => openEditExpenseModal(expense)}
+                            className="p-1.5 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
+                            title="Edit expense"
+                          >
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                            </svg>
+                          </button>
+                          <button
+                            onClick={() => handleDeleteExpense(expense.id)}
+                            className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                            title="Delete expense"
+                          >
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                            </svg>
+                          </button>
+                        </div>
                       </div>
                     </div>
                     {expense.splits.length > 0 && (
@@ -300,7 +398,7 @@ export default function GroupPage({ params }) {
                             key={split.id}
                             className="text-xs bg-gray-100 text-gray-600 px-2 py-1 rounded-full"
                           >
-                            {split.user_name}: ${parseFloat(split.amount).toFixed(2)}
+                            {split.user_name}: ₹{parseFloat(split.amount).toFixed(2)}
                           </span>
                         ))}
                       </div>
@@ -317,7 +415,6 @@ export default function GroupPage({ params }) {
           <div>
             <h2 className="text-lg font-semibold text-gray-900 mb-4">Members ({group.members?.length || 0})</h2>
 
-            {/* Add member form */}
             <div className="bg-white rounded-xl border border-gray-200 p-5 mb-4">
               <h3 className="font-medium text-gray-900 mb-3">Add a member</h3>
 
@@ -351,7 +448,6 @@ export default function GroupPage({ params }) {
               </form>
             </div>
 
-            {/* Member list */}
             <div className="space-y-2">
               {(group.members || []).map((member) => (
                 <div
@@ -381,7 +477,6 @@ export default function GroupPage({ params }) {
           <div>
             <h2 className="text-lg font-semibold text-gray-900 mb-4">Balances</h2>
 
-            {/* Summary cards */}
             {balances.user_balances && balances.user_balances.length > 0 && (
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-5">
                 {balances.user_balances.map((ub) => (
@@ -390,7 +485,7 @@ export default function GroupPage({ params }) {
                     <p className={`text-lg font-semibold mt-1 ${
                       ub.net > 0 ? 'text-green-600' : ub.net < 0 ? 'text-red-600' : 'text-gray-500'
                     }`}>
-                      {ub.net > 0 ? '+' : ''}${ub.net.toFixed(2)}
+                      {ub.net > 0 ? '+' : ''}₹{Math.abs(ub.net).toFixed(2)}
                     </p>
                     <p className="text-xs text-gray-400 mt-0.5">
                       {ub.net > 0 ? 'gets back' : ub.net < 0 ? 'owes' : 'settled up'}
@@ -422,7 +517,7 @@ export default function GroupPage({ params }) {
                           <span className="mx-1 text-gray-400">owes</span>
                           <span className="font-semibold">{debt.to_user.name}</span>
                         </p>
-                        <p className="text-lg font-bold text-red-600">${debt.amount.toFixed(2)}</p>
+                        <p className="text-lg font-bold text-red-600">₹{debt.amount.toFixed(2)}</p>
                       </div>
                     </div>
                     <button
@@ -439,11 +534,13 @@ export default function GroupPage({ params }) {
         )}
       </main>
 
-      {/* Add Expense Modal */}
+      {/* Add / Edit Expense Modal */}
       {showExpenseModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
-          <div className="bg-white rounded-xl shadow-xl p-6 w-full max-w-md">
-            <h3 className="text-lg font-semibold text-gray-900 mb-4">Add Expense</h3>
+          <div className="bg-white rounded-xl shadow-xl p-6 w-full max-w-md max-h-[90vh] overflow-y-auto">
+            <h3 className="text-lg font-semibold text-gray-900 mb-4">
+              {editingExpense ? 'Edit Expense' : 'Add Expense'}
+            </h3>
 
             {expenseError && (
               <div className="mb-4 p-3 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">
@@ -451,7 +548,7 @@ export default function GroupPage({ params }) {
               </div>
             )}
 
-            <form onSubmit={handleAddExpense} className="space-y-4">
+            <form onSubmit={handleSaveExpense} className="space-y-4">
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Description</label>
                 <input
@@ -466,17 +563,20 @@ export default function GroupPage({ params }) {
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Amount ($)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  value={expenseForm.amount}
-                  onChange={(e) => setExpenseForm({ ...expenseForm, amount: e.target.value })}
-                  required
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-900"
-                  placeholder="0.00"
-                />
+                <label className="block text-sm font-medium text-gray-700 mb-1">Amount (₹)</label>
+                <div className="relative">
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 font-medium">₹</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={expenseForm.amount}
+                    onChange={(e) => setExpenseForm({ ...expenseForm, amount: e.target.value })}
+                    required
+                    className="w-full pl-8 pr-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-900"
+                    placeholder="0.00"
+                  />
+                </div>
               </div>
 
               <div>
@@ -495,24 +595,102 @@ export default function GroupPage({ params }) {
                 </select>
               </div>
 
-              <p className="text-xs text-gray-500">
-                The expense will be split evenly among all {group.members?.length || 0} group members.
-              </p>
+              {/* Split mode toggle */}
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-2">Split</label>
+                <div className="flex rounded-lg border border-gray-300 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => handleSplitModeChange('equal')}
+                    className={`flex-1 py-2 text-sm font-medium transition-colors ${
+                      splitMode === 'equal'
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-white text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    Equal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSplitModeChange('custom')}
+                    className={`flex-1 py-2 text-sm font-medium transition-colors border-l border-gray-300 ${
+                      splitMode === 'custom'
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-white text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    Custom
+                  </button>
+                </div>
+              </div>
 
-              <div className="flex gap-3">
+              {splitMode === 'equal' && group.members && (
+                <p className="text-xs text-gray-500">
+                  ₹{expenseForm.amount
+                    ? (parseFloat(expenseForm.amount) / group.members.length).toFixed(2)
+                    : '0.00'} each · split evenly among {group.members.length} members
+                </p>
+              )}
+
+              {splitMode === 'custom' && group.members && (
+                <div>
+                  <div className="space-y-2">
+                    {group.members.map((member) => (
+                      <div key={member.user_id} className="flex items-center gap-3">
+                        <span className="text-sm text-gray-700 flex-1 truncate">
+                          {member.name}
+                          {member.user_id === user.id && (
+                            <span className="ml-1 text-xs text-blue-600">(you)</span>
+                          )}
+                        </span>
+                        <div className="relative">
+                          <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-500 text-sm">₹</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={customSplits[member.user_id] || ''}
+                            onChange={(e) =>
+                              setCustomSplits((prev) => ({ ...prev, [member.user_id]: e.target.value }))
+                            }
+                            className="w-28 pl-7 pr-2 py-1.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-900"
+                            placeholder="0.00"
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {(() => {
+                    const remaining = getCustomSplitRemaining()
+                    const isBalanced = Math.abs(remaining) < 0.01
+                    return (
+                      <div className={`mt-2 text-sm font-medium ${isBalanced ? 'text-green-600' : 'text-amber-600'}`}>
+                        {isBalanced
+                          ? '✓ Splits add up correctly'
+                          : `Remaining: ₹${remaining.toFixed(2)}`}
+                      </div>
+                    )
+                  })()}
+                </div>
+              )}
+
+              <div className="flex gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => { setShowExpenseModal(false); setExpenseError('') }}
+                  onClick={() => { setShowExpenseModal(false); setEditingExpense(null) }}
                   className="flex-1 py-2 px-4 border border-gray-300 text-gray-700 font-medium rounded-lg hover:bg-gray-50 transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={addingExpense}
+                  disabled={savingExpense}
                   className="flex-1 py-2 px-4 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 text-white font-medium rounded-lg transition-colors"
                 >
-                  {addingExpense ? 'Adding...' : 'Add Expense'}
+                  {savingExpense
+                    ? 'Saving...'
+                    : editingExpense ? 'Save Changes' : 'Add Expense'}
                 </button>
               </div>
             </form>
@@ -526,7 +704,7 @@ export default function GroupPage({ params }) {
           <div className="bg-white rounded-xl shadow-xl p-6 w-full max-w-md">
             <h3 className="text-lg font-semibold text-gray-900 mb-1">Record Settlement</h3>
             <p className="text-sm text-gray-500 mb-4">
-              Record a payment between group members.
+              Confirm the payment amount below.
             </p>
 
             {settleError && (
@@ -540,23 +718,26 @@ export default function GroupPage({ params }) {
               const payee = (group.members || []).find((m) => m.user_id === settleData.payee_id)
               return (
                 <div className="mb-4 p-3 bg-blue-50 border border-blue-200 rounded-lg text-blue-800 text-sm">
-                  <strong>{payer?.name}</strong> pays <strong>{payee?.name}</strong> <strong>${parseFloat(settleData.amount).toFixed(2)}</strong>
+                  <strong>{payer?.name}</strong> pays <strong>{payee?.name}</strong>
                 </div>
               )
             })()}
 
             <form onSubmit={handleSettle} className="space-y-4">
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">Amount ($)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  value={settleData.amount}
-                  onChange={(e) => setSettleData({ ...settleData, amount: e.target.value })}
-                  required
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-900"
-                />
+                <label className="block text-sm font-medium text-gray-700 mb-1">Amount (₹)</label>
+                <div className="relative">
+                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500 font-medium">₹</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={settleData.amount}
+                    onChange={(e) => setSettleData({ ...settleData, amount: e.target.value })}
+                    required
+                    className="w-full pl-8 pr-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 text-gray-900"
+                  />
+                </div>
               </div>
 
               <div className="flex gap-3">

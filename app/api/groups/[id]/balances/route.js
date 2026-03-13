@@ -11,7 +11,6 @@ export async function GET(request, { params }) {
 
     const { id } = await params
 
-    // Verify user is a member of this group
     const { data: membership } = await supabaseAdmin
       .from('group_members')
       .select('id')
@@ -23,7 +22,6 @@ export async function GET(request, { params }) {
       return NextResponse.json({ error: 'Group not found or access denied' }, { status: 404 })
     }
 
-    // Get all members
     const { data: members, error: membersError } = await supabaseAdmin
       .from('group_members')
       .select('user_id, users(id, name, email)')
@@ -38,7 +36,6 @@ export async function GET(request, { params }) {
       userMap[m.user_id] = { id: m.users.id, name: m.users.name, email: m.users.email }
     })
 
-    // Get all expenses
     const { data: expenses, error: expensesError } = await supabaseAdmin
       .from('expenses')
       .select('id, paid_by, amount')
@@ -48,7 +45,6 @@ export async function GET(request, { params }) {
       return NextResponse.json({ error: 'Failed to fetch expenses' }, { status: 500 })
     }
 
-    // Get all splits
     const expenseIds = expenses.map((e) => e.id)
     let splits = []
     if (expenseIds.length > 0) {
@@ -63,7 +59,6 @@ export async function GET(request, { params }) {
       splits = splitsData
     }
 
-    // Get settlements
     const { data: settlements, error: settlementsError } = await supabaseAdmin
       .from('settlements')
       .select('payer_id, payee_id, amount')
@@ -73,20 +68,18 @@ export async function GET(request, { params }) {
       return NextResponse.json({ error: 'Failed to fetch settlements' }, { status: 500 })
     }
 
-    // Build balance map: balances[creditor][debtor] = amount debtor owes creditor
-    // i.e., balances[payer][split_user] = split_amount (payer is owed by split_user)
-    const balances = {}
-
-    // Initialize balance map for all members
     const memberIds = Object.keys(userMap)
+
+    // owes[A][B] = amount A owes B (one-directional, no mirroring)
+    const owes = {}
     memberIds.forEach((a) => {
-      balances[a] = {}
+      owes[a] = {}
       memberIds.forEach((b) => {
-        if (a !== b) balances[a][b] = 0
+        if (a !== b) owes[a][b] = 0
       })
     })
 
-    // Process each expense
+    // Process expenses: each split member owes the payer their split amount
     const expenseSplitMap = {}
     splits.forEach((s) => {
       if (!expenseSplitMap[s.expense_id]) expenseSplitMap[s.expense_id] = []
@@ -96,81 +89,64 @@ export async function GET(request, { params }) {
     expenses.forEach((expense) => {
       const payer = expense.paid_by
       const expSplits = expenseSplitMap[expense.id] || []
-
       expSplits.forEach((split) => {
         const debtor = split.user_id
-        // Skip if payer is same as debtor
         if (payer === debtor) return
-
-        // payer is owed split.amount by debtor
-        if (balances[payer] && balances[payer][debtor] !== undefined) {
-          balances[payer][debtor] += parseFloat(split.amount)
-        }
-        if (balances[debtor] && balances[debtor][payer] !== undefined) {
-          balances[debtor][payer] -= parseFloat(split.amount)
+        if (owes[debtor] && owes[debtor][payer] !== undefined) {
+          owes[debtor][payer] += parseFloat(split.amount)
         }
       })
     })
 
-    // Apply settlements: payer paid payee, so payee owes payer less
-    settlements.forEach((settlement) => {
-      const { payer_id, payee_id, amount } = settlement
-      // payer_id paid payee_id, reducing what payer owes payee
-      if (balances[payee_id] && balances[payee_id][payer_id] !== undefined) {
-        balances[payee_id][payer_id] -= parseFloat(amount)
-      }
-      if (balances[payer_id] && balances[payer_id][payee_id] !== undefined) {
-        balances[payer_id][payee_id] += parseFloat(amount)
+    // Apply settlements: payer_id paid payee_id → reduces payer_id's debt to payee_id
+    settlements.forEach(({ payer_id, payee_id, amount }) => {
+      if (owes[payer_id] && owes[payer_id][payee_id] !== undefined) {
+        owes[payer_id][payee_id] -= parseFloat(amount)
       }
     })
 
-    // Simplify: build net debts
-    // netBalance[a][b] > 0 means b owes a net amount
+    // Build net debts by cross-cancelling A↔B
     const netDebts = []
     const processed = new Set()
 
     memberIds.forEach((a) => {
       memberIds.forEach((b) => {
-        if (a >= b) return // avoid duplicates
+        if (a >= b) return
         const key = `${a}-${b}`
         if (processed.has(key)) return
         processed.add(key)
 
-        const aOwesB = balances[b] ? (balances[b][a] || 0) : 0
-        const bOwesA = balances[a] ? (balances[a][b] || 0) : 0
-
-        // Net: positive means b owes a
-        const net = bOwesA - aOwesB
+        // Net: positive means a owes b more than b owes a
+        const net = (owes[a]?.[b] || 0) - (owes[b]?.[a] || 0)
 
         if (net > 0.005) {
-          // b owes a net amount
           netDebts.push({
-            from_user: { id: b, name: userMap[b]?.name, email: userMap[b]?.email },
-            to_user: { id: a, name: userMap[a]?.name, email: userMap[a]?.email },
+            from_user: userMap[a],
+            to_user: userMap[b],
             amount: parseFloat(net.toFixed(2)),
           })
         } else if (net < -0.005) {
-          // a owes b net amount
           netDebts.push({
-            from_user: { id: a, name: userMap[a]?.name, email: userMap[a]?.email },
-            to_user: { id: b, name: userMap[b]?.name, email: userMap[b]?.email },
+            from_user: userMap[b],
+            to_user: userMap[a],
             amount: parseFloat((-net).toFixed(2)),
           })
         }
       })
     })
 
-    // Also compute per-user net balance summary
+    // Per-user net balance summary
     const userBalances = {}
     memberIds.forEach((uid) => {
       let net = 0
       memberIds.forEach((other) => {
         if (uid === other) return
-        net += (balances[uid]?.[other] || 0)
+        net += (owes[other]?.[uid] || 0)  // others owe uid
+        net -= (owes[uid]?.[other] || 0)  // uid owes others
       })
       userBalances[uid] = {
         user: userMap[uid],
-        net: parseFloat(net.toFixed(2)), // positive = owed money, negative = owes money
+        net: parseFloat(net.toFixed(2)),
       }
     })
 
